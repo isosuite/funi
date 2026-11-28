@@ -1,5 +1,7 @@
+import math
 import unittest
 import warnings
+from importlib.metadata import version
 
 import numpy as np
 
@@ -15,6 +17,9 @@ def check(q, tol):
 
 
 class FuniTest(unittest.TestCase):
+    def test_version(self):
+        self.assertEqual(funi.__version__, version("funi"))
+
     def setUp(self):
         rng = np.random.default_rng(0)
         q = rng.random((100, 3))
@@ -65,10 +70,67 @@ class FuniTest(unittest.TestCase):
         assert len(data) == 500
 
     def test_edge_cases(self):
-        for shape in [(0, 3), (1, 3), (5, 1)]:
+        for shape in [(0, 3), (4, 0), (0, 0), (1, 3), (5, 1)]:
             check(np.random.rand(*shape), 1e-9)
         data, ids, inv = funi.unique_rows(np.zeros((4, 2)), 0.0)
         assert len(data) == 1 and inv.tolist() == [0] * 4
+
+    def test_first_representative_within_radius(self):
+        q = np.array([[0.9, 0.4], [0.0, 0.0], [-0.8, -0.55]])
+        _, ids, inv = check(q, 1.0)
+        self.assertEqual(ids.tolist(), [0, 2])
+        self.assertEqual(inv.tolist(), [0, 0, 1])
+
+    def test_distance_range(self):
+        for dtype, exponents in [
+            (np.float32, (-120, 100)),
+            (np.float64, (-1074, -600, 600, 1023)),
+        ]:
+            for exp in exponents:
+                r = math.ldexp(1.0, exp)
+                q = np.array([[0, 0], [r, 0], [r, r]], dtype=dtype)
+                _, ids, inv = funi.unique_rows(q, r)
+                self.assertEqual(ids.tolist(), [0, 2])
+                self.assertEqual(inv.tolist(), [0, 0, 1])
+
+        q = np.array([[2e16, 1], [2e16, 2]])
+        self.assertEqual(funi.unique_rows(q, 1)[1].tolist(), [0])
+        maximum = np.finfo(np.float64).max
+        q = np.array([[maximum], [-maximum], [-maximum]])
+        self.assertEqual(funi.unique_rows(q, maximum)[2].tolist(), [0, 1, 1])
+        q = np.array([[-0.0], [0.0], [math.ulp(0.0)]])
+        self.assertEqual(funi.unique_rows(q, 0)[2].tolist(), [0, 0, 1])
+        q = np.array([[0], [1]], dtype=np.float32)
+        self.assertEqual(funi.unique_rows(q, math.nextafter(1, 0))[1].size, 2)
+
+    def test_invalid_numbers(self):
+        for value in (np.nan, np.inf, -np.inf):
+            with self.assertRaises(ValueError):
+                funi.unique_rows(np.array([[1.0], [value]]), 1.0)
+        for tol in (-1.0, np.nan, np.inf):
+            with self.assertRaises(ValueError):
+                funi.unique_rows(np.empty((0, 2)), tol)
+
+    def test_against_input_order_reference(self):
+        rng = np.random.default_rng(42)
+        for dtype in (np.float32, np.float64):
+            for dim in (1, 3, 12):
+                q = rng.normal(size=(70, dim)).astype(dtype)
+                q = np.vstack([q, q[::3]])[::-1]
+                radius = math.sqrt(dim) / 2
+                ids, inverse = [], []
+                for i, row in enumerate(q):
+                    for group, rep in enumerate(ids):
+                        if math.dist(row, q[rep]) <= radius:
+                            break
+                    else:
+                        group = len(ids)
+                        ids.append(i)
+                    inverse.append(group)
+                rows, actual_ids, actual_inverse = funi.unique_rows(q, radius)
+                np.testing.assert_array_equal(rows, q[ids])
+                np.testing.assert_array_equal(actual_ids, ids)
+                np.testing.assert_array_equal(actual_inverse, inverse)
 
     def test_non_contiguous_and_errors(self):
         check(self.q[:, ::-1], 1e-9)

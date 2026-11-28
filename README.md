@@ -2,10 +2,17 @@
 Find UNIque float array rows.
 [numpy.unique](https://numpy.org/doc/stable/reference/generated/numpy.unique.html) with `axis=0`, but for float arrays and with a tolerance.
 
-Rows are sorted by their projection onto a fixed generic unit direction, then swept: each row claims every
-not-yet-claimed row within `tolerance` (euclidean distance). The sweep window is exact, i.e. no duplicate is
-missed. It is fast whenever few rows project to nearly the same key, which a generic direction ensures even
-for grids; it only degrades if many distinct rows lie within `tolerance` of one hyperplane orthogonal to it.
+Rows are visited in input order. The first unassigned row becomes a representative
+and claims all remaining rows within the given Euclidean tolerance. If a row is
+within range of two representatives, the earlier one wins. For example, with
+one-dimensional rows `[0, 1, 2]` and tolerance `1`, the representatives are
+`[0, 2]` and the inverse is `[0, 0, 1]`.
+
+Inputs must be finite float64 or float32 coordinates and a finite, nonnegative
+tolerance. Zero tolerance groups coordinate-wise equal rows. A gap larger than the tolerance on any coordinate separates
+independent groups. The search handles isolated duplicates directly and uses a
+k-d tree for crowded groups of candidates. Distance checks use float64
+arithmetic for both input types. The returned rows retain their input dtype.
 
 ## Install
 ```bash
@@ -16,6 +23,8 @@ pip install funi
 ```python
 import funi
 import numpy as np
+
+print(funi.__version__)
 
 arr = np.random.random((10000, 3))
 arr = np.vstack((arr, arr, arr))

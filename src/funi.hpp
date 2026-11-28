@@ -4,7 +4,10 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
+#include <stdexcept>
+#include <vector>
 
 namespace funi {
 
@@ -28,29 +31,78 @@ struct Unique {
   Storage<Index> inverse; ///< [n_rows] unique row number of each input row
 };
 
-/// np.unique(axis=0)-like routine for float rows with a tolerance.
-///
-/// Two rows are the same if their euclidean distance is <= `tolerance`.
-/// Grouping is greedy: rows are visited in order of their projection onto a
-/// fixed generic unit direction, and each not-yet-assigned row claims all
-/// unassigned rows within `tolerance` of itself.
-///
-/// Sorting on a unit-vector projection is exact: |u.d| <= |d|, so no row
-/// within tolerance can lie outside the sweep window. A generic direction
-/// (rather than a coordinate axis) separates rows that share coordinates, as
-/// on grids, so the window stays small.
-/// The sorted (key, row) pairs are contiguous, so the sweep reads memory
-/// linearly; only the final distance check touches the original rows.
-///
-/// The representative of each group is its lowest row index, and unique rows
-/// are returned in order of first appearance: [1 2 3 3 5 2 4] -> [1 2 3 5 4].
-///
-/// @param data row-major, `n_rows * n_cols` values
+// Small coordinate runs are scanned directly. For a crowded run,
+// these median splits bound each lookup in the original coordinate space.
+struct KeyedRow {
+  double key;
+  Index row;
+};
+
+constexpr Index leaf_size = 16;
+
+template<typename T>
+void SplitRows(KeyedRow* rows,
+               Index count,
+               const T* data,
+               Index cols,
+               Index axis) {
+  if (count <= leaf_size) {
+    return;
+  }
+  const Index mid = count / 2;
+  std::nth_element(rows, rows + mid, rows + count, [&](auto a, auto b) {
+    return data[a.row * cols + axis] < data[b.row * cols + axis];
+  });
+  rows[mid].key = data[rows[mid].row * cols + axis];
+  const Index next = (axis + 1 == cols) ? 0 : axis + 1;
+  SplitRows(rows, mid, data, cols, next);
+  SplitRows(rows + mid + 1, count - mid - 1, data, cols, next);
+}
+
+template<typename T, typename Claim>
+void VisitNeighbors(const KeyedRow* rows,
+                    Index count,
+                    const T* point,
+                    Index cols,
+                    Index axis,
+                    double radius,
+                    const Claim& claim) {
+  if (count <= leaf_size) {
+    for (Index i{}; i < count; ++i) {
+      claim(rows[i].row);
+    }
+    return;
+  }
+  const Index mid = count / 2;
+  const double delta = static_cast<double>(point[axis]) - rows[mid].key;
+  const Index next = (axis + 1 == cols) ? 0 : axis + 1;
+  if (std::abs(delta) <= radius) {
+    claim(rows[mid].row);
+  }
+  if (delta <= radius) {
+    VisitNeighbors(rows, mid, point, cols, next, radius, claim);
+  }
+  if (delta >= -radius) {
+    VisitNeighbors(rows + mid + 1,
+                   count - mid - 1,
+                   point,
+                   cols,
+                   next,
+                   radius,
+                   claim);
+  }
+}
+
+/// Greedy Euclidean-radius groups. The first unassigned input row becomes
+/// the representative and claims every unassigned neighbor within tolerance.
 template<typename T>
 Unique UniqueRows(const T* data,
                   const Index n_rows,
                   const Index n_cols,
-                  const T tolerance) {
+                  const double tolerance) {
+  if (!std::isfinite(tolerance) || tolerance < 0) {
+    throw std::invalid_argument("tolerance must be finite and nonnegative");
+  }
   Unique out;
   out.n_rows = n_rows;
   out.inverse = Allocate<Index>(n_rows);
@@ -58,6 +110,7 @@ Unique UniqueRows(const T* data,
   std::fill_n(inverse, n_rows, Index{-1});
 
   if (n_rows == 0) {
+    out.ids = Allocate<Index>(0);
     return out;
   }
   if (n_cols == 0) { // zero-width rows are all equal
@@ -68,90 +121,133 @@ Unique UniqueRows(const T* data,
     return out;
   }
 
-  // Fixed, generic unit direction (golden-angle cosines, reproducible). Any
-  // unit vector keeps the sweep exact; a generic one gives distinct keys to
-  // rows that share coordinates (grids, planes), keeping the window small.
-  auto direction = Allocate<double>(n_cols);
-  double norm2{};
-  for (Index c{}; c < n_cols; ++c) {
-    direction[c] = std::cos(1.0 + 2.399963229728653 * static_cast<double>(c));
-    norm2 += direction[c] * direction[c];
-  }
-  for (Index c{}; c < n_cols; ++c) {
-    direction[c] /= std::sqrt(norm2);
-  }
-
-  // (key, row) sorted by key, then row. Keys are doubles even for float data
-  // so that key rounding cannot break the window guarantee.
-  struct Keyed {
-    double key;
-    Index row;
-  };
-  auto keyed = Allocate<Keyed>(n_rows);
+  auto keyed = Allocate<KeyedRow>(n_rows);
   for (Index r{}; r < n_rows; ++r) {
-    double key{};
     for (Index c{}; c < n_cols; ++c) {
-      key += direction[c] * static_cast<double>(data[r * n_cols + c]);
-    }
-    keyed[r] = {key, r};
-  }
-  std::sort(keyed.get(),
-            keyed.get() + n_rows,
-            [](const Keyed& a, const Keyed& b) {
-              return a.key < b.key || (a.key == b.key && a.row < b.row);
-            });
-
-  const T tol2 = tolerance * tolerance;
-  auto close = [&](const Index a, const Index b) {
-    T sum{};
-    for (Index c{}; c < n_cols; ++c) {
-      const T d = data[a * n_cols + c] - data[b * n_cols + c];
-      sum += d * d;
-    }
-    return sum <= tol2;
-  };
-
-  // greedy sweep; lowest[g] is the lowest row of group g
-  auto lowest = Allocate<Index>(n_rows);
-  Index n_groups{};
-  for (Index s{}; s < n_rows; ++s) {
-    const Index first = keyed[s].row;
-    if (inverse[first] != -1) {
-      continue;
-    }
-    const Index group = n_groups++;
-    Index low = first;
-    inverse[first] = group;
-    for (Index t = s + 1;
-         t < n_rows && keyed[t].key - keyed[s].key <= tolerance;
-         ++t) {
-      const Index row = keyed[t].row;
-      if (inverse[row] == -1 && close(first, row)) {
-        inverse[row] = group;
-        low = std::min(low, row);
+      if (!std::isfinite(data[r * n_cols + c])) {
+        throw std::invalid_argument("query coordinates must be finite");
       }
     }
-    lowest[group] = low;
+    keyed[r].row = r;
   }
-  keyed.reset();
 
-  // relabel groups by first appearance: a row opens its group iff it is the
-  // group's lowest row
-  auto label = Allocate<Index>(n_groups);
-  out.n_unique = n_groups;
-  out.ids = Allocate<Index>(n_groups);
+  // Keep the common distance check free of square roots and divisions.
+  // Only extreme radii need rescaling. Power-of-two scaling is exact
+  // whenever its result is representable.
+  const bool scale =
+      tolerance > 0
+      && (tolerance < std::sqrt(std::numeric_limits<double>::min())
+          || tolerance >= std::sqrt(std::numeric_limits<double>::max()));
+  const int exponent = scale ? std::ilogb(tolerance) : 0;
+  const double radius = scale ? std::scalbn(tolerance, -exponent) : tolerance;
+  const double radius2 = radius * radius;
+  auto close = [&](Index a, Index b) {
+    const T* lhs = data + a * n_cols;
+    const T* rhs = data + b * n_cols;
+    if (tolerance == 0) {
+      return std::equal(lhs, lhs + n_cols, rhs);
+    }
+    double sum{};
+    for (Index c{}; c < n_cols; ++c) {
+      double d = static_cast<double>(lhs[c]) - static_cast<double>(rhs[c]);
+      if (scale) {
+        d = std::scalbn(d, -exponent);
+      }
+      sum += d * d;
+    }
+    return sum <= radius2;
+  };
+
+  std::vector<Index> visit_order;
+  auto group_run = [&](KeyedRow* rows, Index count) {
+    // Exact duplicates and isolated tight clusters usually finish here.
+    const Index first =
+        std::min_element(rows, rows + count, [](auto a, auto b) {
+          return a.row < b.row;
+        })->row;
+    ++out.n_unique;
+    Index remaining{};
+    for (Index i{}; i < count; ++i) {
+      const Index row = rows[i].row;
+      if (row == first || close(first, row)) {
+        inverse[row] = first;
+      } else {
+        rows[remaining++] = rows[i];
+      }
+    }
+    if (remaining == 0) {
+      return;
+    }
+    visit_order.clear();
+    for (Index i{}; i < remaining; ++i) {
+      visit_order.push_back(rows[i].row);
+    }
+    std::sort(visit_order.begin(), visit_order.end());
+    SplitRows(rows, remaining, data, n_cols, 0);
+    for (Index r : visit_order) {
+      if (inverse[r] != -1) {
+        continue;
+      }
+      ++out.n_unique;
+      inverse[r] = r;
+      VisitNeighbors(rows,
+                     remaining,
+                     data + r * n_cols,
+                     n_cols,
+                     0,
+                     tolerance,
+                     [&](Index row) {
+                       if (inverse[row] == -1 && close(r, row)) {
+                         inverse[row] = r;
+                       }
+                     });
+    }
+  };
+
+  // A gap larger than the radius on any one axis separates independent
+  // problems. Try the next axis only when the run has at least halved,
+  // so constant coordinates and high dimensions cannot cause deep recursion.
+  auto partition =
+      [&](auto&& self, KeyedRow* rows, Index count, Index axis) -> void {
+    while (axis + 1 < n_cols
+           && std::all_of(rows + 1, rows + count, [&](const KeyedRow& row) {
+                return data[row.row * n_cols + axis]
+                       == data[rows[0].row * n_cols + axis];
+              })) {
+      ++axis;
+    }
+    for (Index i{}; i < count; ++i) {
+      rows[i].key = data[rows[i].row * n_cols + axis];
+    }
+    std::sort(rows, rows + count, [](auto a, auto b) { return a.key < b.key; });
+    for (Index begin{}; begin < count;) {
+      Index end = begin + 1;
+      while (end < count && rows[end].key - rows[end - 1].key <= tolerance) {
+        ++end;
+      }
+      const Index size = end - begin;
+      if (size > leaf_size && size <= count / 2 && axis + 1 < n_cols) {
+        self(self, rows + begin, size, axis + 1);
+      } else {
+        group_run(rows + begin, size);
+      }
+      begin = end;
+    }
+  };
+  partition(partition, keyed.get(), n_rows, 0);
+
+  // Each representative precedes its members, so one pass turns original
+  // row numbers into compact group labels in input order.
+  out.ids = Allocate<Index>(out.n_unique);
   Index next{};
   for (Index r{}; r < n_rows; ++r) {
-    const Index g = inverse[r];
-    if (lowest[g] == r) {
-      label[g] = next;
-      out.ids[next++] = r;
+    if (inverse[r] == r) {
+      out.ids[next] = r;
+      inverse[r] = next++;
+    } else {
+      inverse[r] = inverse[inverse[r]];
     }
   }
-  for (Index r{}; r < n_rows; ++r) {
-    inverse[r] = label[inverse[r]];
-  }
-
   return out;
 }
 
