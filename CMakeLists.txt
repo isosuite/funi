@@ -3,7 +3,10 @@ project(funi LANGUAGES CXX)
 
 # Standalone CMake builds also use the version declared in pyproject.toml.
 set(metadata_file "${CMAKE_CURRENT_SOURCE_DIR}/pyproject.toml")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${metadata_file}")
+set_property(
+  DIRECTORY
+  APPEND
+  PROPERTY CMAKE_CONFIGURE_DEPENDS "${metadata_file}")
 file(STRINGS "${metadata_file}" version_line REGEX "^version *= *\"")
 if(NOT version_line MATCHES "^version *= *\"([^\"]+)\"$")
   message(FATAL_ERROR "Cannot read the project version from pyproject.toml")
