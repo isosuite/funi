@@ -42,13 +42,14 @@ nb::tuple Run(const ReadOnlyArray& input, const double tolerance) {
     copy = funi::Allocate<T>(n_rows * n_cols);
     for (size_t r{}; r < n_rows; ++r) {
       for (size_t c{}; c < n_cols; ++c) {
-        copy[r * n_cols + c] = src[r * row_stride + c * col_stride];
+        copy[r * n_cols + c] = src[static_cast<int64_t>(r) * row_stride
+                                   + static_cast<int64_t>(c) * col_stride];
       }
     }
     data = copy.get();
   }
 
-  auto u = funi::UniqueRows<T>(data, n_rows, n_cols, static_cast<T>(tolerance));
+  auto u = funi::UniqueRows<T>(data, n_rows, n_cols, tolerance);
 
   const size_t n_unique = u.n_unique;
   auto unique_data = funi::Allocate<T>(n_unique * n_cols);
@@ -93,14 +94,17 @@ nb::tuple UniqueRows(const ReadOnlyArray& query,
 
 NB_MODULE(funi, m) {
   m.doc() = "Find unique float array rows within a tolerance.";
-  m.def("unique_rows",
-        &UniqueRows,
-        nb::arg("query"),
-        nb::arg("tolerance"),
-        nb::arg("sorted_index") = nb::none(),
-        nb::arg("method") = nb::none(),
-        "Returns (unique_rows, unique_ids, inverse). Unique rows are in order "
-        "of first appearance. `sorted_index` and `method` are deprecated, "
-        "ignored and only kept for backward compatibility.");
-  m.attr("__version__") = "0.1.0";
+  m.def(
+      "unique_rows",
+      &UniqueRows,
+      nb::arg("query"),
+      nb::arg("tolerance"),
+      nb::arg("sorted_index") = nb::none(),
+      nb::arg("method") = nb::none(),
+      "Returns (unique_rows, unique_ids, inverse). Each input row joins the "
+      "first representative within Euclidean tolerance, or becomes a new "
+      "representative. Coordinates and tolerance must be finite and tolerance "
+      "must be nonnegative. `sorted_index` and `method` are deprecated, "
+      "ignored and only kept for backward compatibility.");
+  m.attr("__version__") = FUNI_VERSION;
 }
